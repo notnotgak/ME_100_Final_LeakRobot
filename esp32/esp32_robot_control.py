@@ -15,6 +15,8 @@ import espnow
 import math
 import sys
 from time import sleep_ms, ticks_ms, ticks_diff
+from water_safety import WaterSafety  # DCLAR_WATER_IRQ_PATCH_V2
+from obstacle_safety import ObstacleController  # DCLAR_OBSTACLE_V1
 
 from motor_test_protocol import (
     parse_motor_stop_message,
@@ -52,6 +54,11 @@ active_tile_mission = None
 active_path_job = None
 last_completed_tile = None
 robot_pose_valid = True
+water = WaterSafety(gpio=16)
+obstacle = ObstacleController(globals())
+water_peer = None
+water_cleared_pending = None
+water_cleared_last_tx = None
 
 
 def send_reply(radio, peer_mac, message):
@@ -66,6 +73,109 @@ def stop_motors():
     if motor_driver is not None and hasattr(motor_driver, "stop"):
         motor_driver.stop()
 
+
+
+# ---------- Water interrupt service; called in the main robot event loop. ----------
+def pause_for_leak():
+    global active_motor_test, robot_pose_valid
+    stop_motors()
+    if active_motor_test is not None:
+        active_motor_test = None
+        robot_pose_valid = False  # Manual jog did not finish.
+    job = active_path_job
+    if job is not None and not job.get("paused"):
+        if "step_started_ms" in job:
+            elapsed = max(0, ticks_diff(ticks_ms(), job["step_started_ms"]))
+            job["remaining_ms"] = max(0, job["step_duration_ms"] - elapsed)
+        else:
+            job["remaining_ms"] = job["steps"][job["step_index"]][0]
+        job["paused"] = True
+
+
+def abort_for_leak():
+    global active_path_job, active_tile_mission, active_motor_test, robot_pose_valid
+    stop_motors()
+    # Never claim a segment or tile completed on an accepted leak.
+    if active_path_job is not None or active_motor_test is not None:
+        robot_pose_valid = False
+    active_path_job = None
+    active_tile_mission = None
+    active_motor_test = None
+
+
+def water_alert_payload():
+    mission = active_tile_mission["mission_id"] if active_tile_mission else "NONE"
+    sequence = active_path_job["segment"]["sequence"] if active_path_job else -1
+    return "LEAK_ALERT|%s|%s|%d|WET" % (water.event_id, mission, sequence)
+
+
+def service_water(radio):
+    global water_cleared_pending, water_cleared_last_tx
+    change = water.service()
+    if change == "TRIGGER":
+        water_cleared_pending = None
+        pause_for_leak()
+        sys.stdout.write("WATER_INTERRUPT|%s\n" % water.event_id)
+    elif change == "RESUME":
+        job = active_path_job
+        if job is not None and job.get("paused") and not obstacle.blocked():
+            if job.get("remaining_ms", 0) > 0:
+                # Same segment and step; only the remaining scheduled time runs.
+                job["paused"] = False
+                start_path_step(job)
+            else:
+                job["paused"] = False
+                job["step_started_ms"] = ticks_ms()
+                job["step_duration_ms"] = 0
+        water_cleared_pending = water.event_id
+        water_cleared_last_tx = None
+    if (water_peer is not None and water_cleared_pending is not None and
+            (water_cleared_last_tx is None or
+             ticks_diff(ticks_ms(), water_cleared_last_tx) >= 1500)):
+        water_cleared_last_tx = ticks_ms()
+        try:
+            send_reply(radio, water_peer,
+                       "LEAK_CLEARED|%s|RESUMED" % water_cleared_pending)
+        except Exception as error:
+            sys.stdout.write("LEAK_TX_FAIL|%s\n" % error)
+    if water_peer is not None and water.alert_due():
+        water.alert_attempted()
+        try:
+            send_reply(radio, water_peer, water_alert_payload())
+        except Exception as error:
+            sys.stdout.write("LEAK_TX_FAIL|%s\n" % error)
+
+
+def handle_water_command(radio, peer_mac, text):
+    global water_cleared_pending
+    fields = text.split("|")
+    if fields[0] == "LEAK_CLEARED_ACK":
+        if len(fields) == 2 and fields[1] == water_cleared_pending:
+            water_cleared_pending = None
+        return True
+    if fields[0] == "LEAK_QUERY":
+        send_reply(radio, peer_mac, "LEAK_STATUS|%s|%s|%d" % (
+            water.event_id or "NONE", water.state, int(water.wet())
+        ))
+        return True
+    if fields[0] not in ("LEAK_ACCEPT", "LEAK_DECLINE", "LEAK_RESET"):
+        return False
+    if len(fields) != 2 or not fields[1]:
+        send_reply(radio, peer_mac, "LEAK_ERROR|NONE|BAD_FORMAT")
+        return True
+    status, action = water.decision(fields[0], fields[1])
+    if action == "ACCEPT":
+        abort_for_leak()
+    elif action == "RESET":
+        # Deliberately do not resume a cancelled route after reset.
+        stop_motors()
+    if status in ("DECLINED_WAIT_DRY", "ACCEPTED_LOCKED"):
+        send_reply(radio, peer_mac, "LEAK_DECISION_ACK|%s|%s" % (fields[1], status))
+    elif status == "READY_RECALIBRATE":
+        send_reply(radio, peer_mac, "LEAK_RESET_ACK|%s|READY_RECALIBRATE" % fields[1])
+    else:
+        send_reply(radio, peer_mac, "LEAK_ERROR|%s|%s" % (fields[1], status))
+    return True
 
 def handle_motor_test_message(radio, peer_mac, text):
     """Start or stop one short, acknowledged open-loop motor jog."""
@@ -133,7 +243,7 @@ def handle_motor_test_message(radio, peer_mac, text):
 def service_motor_test(radio):
     """Stop a jog at its deadline, even if no STOP packet is sent."""
     global active_motor_test
-    if active_motor_test is None:
+    if active_motor_test is None or water.blocked() or obstacle.blocked():
         return
     elapsed = ticks_diff(ticks_ms(), active_motor_test["started_ms"])
     if elapsed >= active_motor_test["duration_ms"]:
@@ -206,6 +316,11 @@ def schedule_segment(segment):
 
 def start_path_step(job):
     duration_ms, left_direction, right_direction = job["steps"][job["step_index"]]
+    duration_ms = job.pop("remaining_ms", duration_ms)
+    if water.blocked() or obstacle.blocked():
+        job["remaining_ms"] = duration_ms
+        job["paused"] = True
+        return
     motor_driver.set_motors(
         PATH_DUTY_U16, left_direction, PATH_DUTY_U16, right_direction
     )
@@ -218,6 +333,8 @@ def service_path_execution(radio):
     global active_path_job, active_tile_mission, last_completed_tile, robot_pose
     job = active_path_job
     if job is None:
+        return
+    if water.blocked() or obstacle.blocked() or job.get("paused"):
         return
     if ticks_diff(ticks_ms(), job["step_started_ms"]) < job["step_duration_ms"]:
         return
@@ -364,9 +481,21 @@ def handle_radio_message(radio, sender_mac, raw_payload, geometry, last_done):
         return last_done
 
     try:
+        if obstacle.handle_command(radio, sender_mac, text):
+            return last_done
+        if obstacle.blocked() and not (
+                text.startswith("MISSION_STOP|") or text.startswith("RADIO_PING|")
+                or text.startswith("LEAK_")):
+            send_reply(radio, sender_mac, "OBSTACLE_ERROR|%s|MOTION_BLOCKED" % (obstacle.event_id or "NONE"))
+            return last_done
+        if handle_water_command(radio, sender_mac, text):
+            return last_done
+        if water.blocked() and not (text.startswith("MISSION_STOP|") or text.startswith("RADIO_PING|")):
+            send_reply(radio, sender_mac, "LEAK_ERROR|%s|MOTION_BLOCKED" % (water.event_id or "NONE"))
+            return last_done
         if text.startswith("RADIO_PING|"):
             token = text.split("|", 1)[1]
-            path_status = "PATH_READY" if path_calibration_error() is None else "PATH_NOT_CONFIGURED"
+            path_status = "PATH_READY" if (path_calibration_error() is None and not water.blocked() and not obstacle.blocked()) else "PATH_NOT_CONFIGURED"
             pose_status = "POSE_VALID" if robot_pose_valid else "POSE_UNKNOWN"
             send_reply(radio, sender_mac, "RADIO_PONG|%s|%s|%s|%.4f|%.4f|%.2f" % (
                 token, path_status, pose_status, robot_pose[0], robot_pose[1], robot_pose[2]
@@ -559,20 +688,35 @@ sys.stdout.write("ROBOT_READY|%d|%s\n" % (
 ))
 
 while True:
+    service_water(radio)
+    try:
+        obstacle.service(radio)
+    except Exception as error:
+        stop_motors()
+        obstacle.mode = obstacle.LOCKED
+        robot_pose_valid = False
+        sys.stdout.write("OBSTACLE_FATAL|%s\n" % error)
     received = radio.recv(0)
     # recv(0) returns (None, None) when no packet is ready on MicroPython 1.28.
     if received and received[0] is not None and received[1] is not None:
         sender_mac, raw_payload = received
+        obstacle.set_peer(sender_mac)
+        if water_peer is not None and sender_mac != water_peer:
+            continue  # Keep decisions bound to the initial controller peer.
         try:
             radio.add_peer(sender_mac)
         except Exception:
             # The main controller may already be registered as an ESP-NOW peer.
             pass
+        if water_peer is None:
+            water_peer = sender_mac
         sys.stdout.write("RX " + raw_payload.decode(errors="replace") + "\n")
         last_done = handle_radio_message(
             radio, sender_mac, raw_payload, None, last_done
         )
     try:
+        service_water(radio)
+        obstacle.service(radio)
         service_motor_test(radio)
         service_path_execution(radio)
     except Exception as error:
