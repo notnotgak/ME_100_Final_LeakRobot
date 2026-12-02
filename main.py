@@ -36,6 +36,7 @@ Tkinter mini-glossary for reading this file:
 import math                         # Distance calculation for smooth movement.
 import json                         # Save the planned route as a readable file.
 import uuid                         # Keep mission IDs unique across app restarts.
+import time                         # Monotonic pause-aware timeouts.
 import tkinter as tk                # Base windows, Canvas drawing, and events.
 from tkinter import ttk             # Themed labels, buttons, frames, and menus.
 from pathlib import Path             # Build a save-file path beside this script.
@@ -144,6 +145,14 @@ hardware_path_index = 0
 hardware_waiting_sequence = None
 hardware_waiting_ready = False
 hardware_waiting_tile_done = False
+leak_alert_id = None  # DCLAR_GUI_LEAK_PATCH_V2
+obstacle_active_id = None  # DCLAR_OBSTACLE_V1
+obstacle_lockout = False
+obstacle_resume_grace_until = 0.0
+obstacle_popup = None
+leak_popup = None
+leak_lockout = False
+leak_resume_grace_until = 0.0
 hardware_preflight_token = None
 hardware_preflight_stage = None
 hardware_radio_ready = False
@@ -2051,12 +2060,12 @@ def send_esp32_line(message):
         return False
 
 
-def stop_hardware_mission(message):
+def stop_hardware_mission(message, send_stop=True):
     """Clear the queued path after the robot reports an execution error."""
     global hardware_mission_id, hardware_path_commands, hardware_waiting_sequence
     global hardware_waiting_ready, hardware_waiting_tile_done
     global local_control_ready, hardware_preflight_stage
-    if hardware_mission_id is not None and esp32_link is not None:
+    if send_stop and hardware_mission_id is not None and esp32_link is not None:
         send_esp32_line("MISSION_STOP|%s" % hardware_mission_id)
     if run_mode == "local_test" and fake_robot_mode and esp32_link is not None:
         hardware_preflight_stage = "local_disable"
@@ -2077,7 +2086,8 @@ def stop_hardware_mission(message):
 def send_next_hardware_segment():
     """Send one planned segment and wait for its matching robot DONE reply."""
     global hardware_waiting_sequence, hardware_waiting_tile_done
-    if hardware_mission_id is None:
+    if (hardware_mission_id is None or leak_alert_id is not None or leak_lockout
+            or obstacle_active_id is not None or obstacle_lockout):
         return
     if hardware_path_index >= len(hardware_path_commands):
         hardware_waiting_tile_done = True
@@ -2102,6 +2112,11 @@ def send_next_hardware_segment():
         sequence = hardware_waiting_sequence
 
         def segment_timeout():
+            if (leak_alert_id is not None or obstacle_active_id is not None or
+                    time.monotonic() < leak_resume_grace_until or
+                    time.monotonic() < obstacle_resume_grace_until):
+                window.after(1000, segment_timeout)
+                return
             if (hardware_mission_id == mission_id
                     and hardware_waiting_sequence == sequence):
                 stop_hardware_mission(
@@ -2165,6 +2180,167 @@ def schedule_local_mode_off_timeout():
     window.after(3000, local_mode_off_timeout)
 
 
+
+def _close_leak_popup():
+    global leak_popup
+    if leak_popup is not None and leak_popup.winfo_exists():
+        leak_popup.destroy()
+    leak_popup = None
+
+
+def _leak_response(kind):
+    if leak_alert_id is None:
+        return
+    if send_esp32_line("%s|%s" % (kind, leak_alert_id)):
+        serial_status_text.set("Sent %s; waiting for robot confirmation" % kind)
+
+
+def _display_leak_popup():
+    global leak_popup
+    _close_leak_popup()
+    leak_popup = tk.Toplevel(window)
+    leak_popup.title("DCLAR - Water detected")
+    leak_popup.transient(window)
+    leak_popup.lift()
+    leak_popup.attributes("-topmost", True)
+    leak_popup.protocol("WM_DELETE_WINDOW", lambda: None)  # No accidental dismiss.
+    frame = ttk.Frame(leak_popup, padding=18)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(frame, text="WATER DETECTED - ROBOT STOPPED", font=("Arial", 12, "bold")).pack(pady=5)
+    ttk.Label(frame, text=(
+        "Decline: resume current path ONLY after sensor stays dry.\n"
+        "Accept: cancel mission; robot remains locked until dry and reset."
+    )).pack(pady=6)
+    ttk.Button(frame, text="Decline alert (resume when dry)",
+               command=lambda: _leak_response("LEAK_DECLINE")).pack(fill="x", pady=4)
+    ttk.Button(frame, text="Accept alert (cancel mission)",
+               command=lambda: _leak_response("LEAK_ACCEPT")).pack(fill="x", pady=4)
+    ttk.Button(frame, text="Clear lockout after drying (manual reset)",
+               command=lambda: _leak_response("LEAK_RESET")).pack(fill="x", pady=4)
+
+
+def _handle_leak_reply(robot_fields):
+    global leak_alert_id, leak_lockout, leak_resume_grace_until, hardware_radio_ready
+    kind = robot_fields[0]
+    if kind == "LEAK_ALERT" and len(robot_fields) >= 2:
+        event_id = robot_fields[1]
+        if leak_alert_id != event_id:
+            leak_alert_id = event_id
+            _display_leak_popup()
+            append_serial_log("ROBOT WATER ALERT: " + "|".join(robot_fields))
+        serial_status_text.set("WATER DETECTED. Robot paused; respond in alert window")
+        return True
+    if kind == "LEAK_DECISION_ACK" and len(robot_fields) >= 3:
+        event_id, status = robot_fields[1:3]
+        if event_id != leak_alert_id:
+            return True
+        serial_status_text.set("Leak operator response: " + status)
+        if status == "ACCEPTED_LOCKED":
+            leak_lockout = True
+            hardware_radio_ready = False
+            # Drop GUI's queued path. Robot has already aborted and stopped.
+            stop_hardware_mission("LEAK ACCEPTED: mission cancelled; dry and reset required", send_stop=False)
+        return True
+    if kind == "LEAK_CLEARED" and len(robot_fields) >= 3:
+        send_esp32_line("LEAK_CLEARED_ACK|%s" % robot_fields[1])
+        if robot_fields[1] != leak_alert_id:
+            return True
+        leak_resume_grace_until = time.monotonic() + 20.0
+        leak_alert_id = None
+        _close_leak_popup()
+        serial_status_text.set("Leak cleared: rover resumed the interrupted step")
+        return True
+    if kind == "LEAK_RESET_ACK" and len(robot_fields) >= 3:
+        if robot_fields[1] != leak_alert_id:
+            return True
+        leak_lockout = False
+        hardware_radio_ready = False  # Recalibrate/confirm start pose before new path.
+        leak_alert_id = None
+        _close_leak_popup()
+        serial_status_text.set("Leak reset accepted. Reposition and recalibrate robot before starting")
+        return True
+    if kind == "LEAK_ERROR":
+        serial_status_text.set("Leak response rejected: " + "|".join(robot_fields[1:]))
+        return True
+    if kind == "LEAK_STATUS":
+        append_serial_log("Rover water safety: " + "|".join(robot_fields[1:]))
+        return True
+    return False
+
+
+# -------- RCWL-1601 obstacle safety events via existing ESP-NOW bridge --------
+def _close_obstacle_popup():
+    global obstacle_popup
+    if obstacle_popup is not None and obstacle_popup.winfo_exists():
+        obstacle_popup.destroy()
+    obstacle_popup = None
+
+
+def _show_obstacle_verify():
+    global obstacle_popup
+    _close_obstacle_popup()
+    obstacle_popup = tk.Toplevel(window)
+    obstacle_popup.title("DCLAR - Obstacle: check alignment")
+    obstacle_popup.transient(window)
+    obstacle_popup.lift()
+    frame = ttk.Frame(obstacle_popup, padding=16)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(frame, text="Obstacle bypass finished; motors stopped.").pack(pady=5)
+    ttk.Label(frame, text="Confirm the robot is on its original lane,\n"
+              "the path ahead is clear, and no water alert is active.\n"
+              "Do not confirm unless the physical pose was checked.").pack(pady=6)
+    ttk.Button(frame, text="I checked alignment - continue",
+               command=lambda: send_esp32_line("OBSTACLE_CONFIRM|%s" % obstacle_active_id)
+               if obstacle_active_id else None).pack(fill="x", pady=4)
+    ttk.Button(frame, text="STOP mission instead",
+               command=lambda: stop_hardware_mission("Obstacle alignment not verified")
+               ).pack(fill="x", pady=4)
+
+
+def _handle_obstacle_reply(robot_fields):
+    global obstacle_active_id, obstacle_lockout, obstacle_resume_grace_until
+    global hardware_radio_ready
+    kind = robot_fields[0]
+    if kind == "OBSTACLE_STOP" and len(robot_fields) >= 6:
+        if obstacle_active_id != robot_fields[1]:
+            obstacle_active_id = robot_fields[1]
+            append_serial_log("ULTRASONIC STOP: " + "|".join(robot_fields))
+        serial_status_text.set("Obstacle ahead: " + robot_fields[4] + " cm. Robot stopped")
+        return True
+    if kind == "OBSTACLE_BYPASS":
+        serial_status_text.set("Experimental obstacle bypass started; monitor robot")
+        return True
+    if kind == "OBSTACLE_VERIFY" and len(robot_fields) >= 2:
+        if robot_fields[1] == obstacle_active_id:
+            serial_status_text.set("Obstacle bypass complete: alignment confirmation needed")
+            _show_obstacle_verify()
+        return True
+    if kind == "OBSTACLE_RESUMED" and len(robot_fields) >= 2:
+        if robot_fields[1] == obstacle_active_id:
+            obstacle_active_id = None
+            obstacle_resume_grace_until = time.monotonic() + 25.0
+            serial_status_text.set("Obstacle resolved; planned path resumed (open-loop)")
+            _close_obstacle_popup()
+        return True
+    if kind == "OBSTACLE_ABORT" and len(robot_fields) >= 3:
+        obstacle_lockout = True
+        hardware_radio_ready = False
+        obstacle_active_id = None
+        _close_obstacle_popup()
+        stop_hardware_mission("Ultrasonic safety stop: " + robot_fields[2], send_stop=False)
+        return True
+    if kind == "OBSTACLE_RESET_ACK":
+        obstacle_lockout = False
+        obstacle_active_id = None
+        hardware_radio_ready = False
+        serial_status_text.set("Obstacle reset. Reposition and calibrate before starting")
+        return True
+    if kind in ("OBSTACLE_STATUS", "OBSTACLE_ERROR"):
+        append_serial_log("OBSTACLE: " + "|".join(robot_fields))
+        serial_status_text.set("Obstacle control: " + "|".join(robot_fields[1:]))
+        return True
+    return False
+
 def handle_robot_radio_event(line):
     """Process a robot reply relayed by the main-control ESP32."""
     global hardware_path_index, robot_row, robot_column, robot_heading
@@ -2179,6 +2355,16 @@ def handle_robot_radio_event(line):
         return
     robot_fields = fields[2].split("|")
     kind = robot_fields[0]
+    if _handle_obstacle_reply(robot_fields):
+        return
+    if obstacle_active_id is not None and kind in ("DONE", "TILE_DONE"):
+        append_serial_log("Ignored completion during obstacle stop")
+        return
+    if _handle_leak_reply(robot_fields):
+        return
+    if leak_alert_id is not None and kind in ("DONE", "TILE_DONE"):
+        append_serial_log("Ignored completion while leak paused: " + fields[2])
+        return
 
     if kind == "RADIO_PONG" and len(robot_fields) >= 2:
         token = robot_fields[1]
@@ -2416,6 +2602,11 @@ def handle_robot_radio_event(line):
         mission_id = hardware_mission_id
 
         def tile_done_timeout():
+            if (leak_alert_id is not None or obstacle_active_id is not None or
+                    time.monotonic() < obstacle_resume_grace_until or
+                    time.monotonic() < leak_resume_grace_until):
+                window.after(1000, tile_done_timeout)
+                return
             if hardware_mission_id == mission_id and hardware_waiting_tile_done:
                 stop_hardware_mission("Robot did not confirm completion of the tile path")
 
@@ -2451,8 +2642,9 @@ def start_hardware_path():
     if not is_local_test and not hardware_radio_ready:
         serial_status_text.set("Robot radio validation is required before starting a path")
         return
-    if leak_stop_latched:
-        serial_status_text.set("Acknowledge the leak stop before sending a path")
+    if (leak_stop_latched or leak_alert_id is not None or leak_lockout
+            or obstacle_active_id is not None or obstacle_lockout):
+        serial_status_text.set("Acknowledge/reset the water leak before sending a path")
         return
     if hardware_mission_id is not None:
         serial_status_text.set("A hardware path is already in progress")
@@ -2500,6 +2692,11 @@ def start_hardware_path():
     mission_id = hardware_mission_id
 
     def ready_timeout():
+        if (leak_alert_id is not None or obstacle_active_id is not None or
+                time.monotonic() < obstacle_resume_grace_until or
+                time.monotonic() < leak_resume_grace_until):
+            window.after(1000, ready_timeout)
+            return
         if hardware_mission_id == mission_id and hardware_waiting_ready:
             stop_hardware_mission("Robot did not accept the tile mission manifest")
 
